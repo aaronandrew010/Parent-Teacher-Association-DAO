@@ -8,7 +8,13 @@
 (define-constant ERR_ALREADY_VOTED (err u106))
 (define-constant ERR_INSUFFICIENT_FUNDS (err u107))
 (define-constant ERR_INVALID_AMOUNT (err u108))
+(define-constant ERR_NO_REWARDS_AVAILABLE (err u109))
+(define-constant ERR_COOLDOWN_ACTIVE (err u110))
+(define-constant REWARD_AMOUNT u1000000)
+(define-constant REWARD_THRESHOLD u5)
+(define-constant REWARD_COOLDOWN u1440)
 
+(define-data-var total-rewards-distributed uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
 
@@ -244,5 +250,88 @@
       votes-against: votes-against
     }))
     none
+  )
+)
+
+
+(define-map member-activity principal
+  {
+    proposals-created: uint,
+    votes-cast: uint,
+    engagement-score: uint,
+    last-reward-claimed: uint,
+    total-rewards-earned: uint
+  }
+)
+
+(define-public (track-proposal-activity (member principal))
+  (let (
+    (current-activity (default-to 
+      {proposals-created: u0, votes-cast: u0, engagement-score: u0, last-reward-claimed: u0, total-rewards-earned: u0}
+      (map-get? member-activity member)))
+    (new-proposals (+ (get proposals-created current-activity) u1))
+    (new-score (+ (get engagement-score current-activity) u2))
+  )
+    (ok (map-set member-activity member (merge current-activity {
+      proposals-created: new-proposals,
+      engagement-score: new-score
+    })))
+  )
+)
+
+(define-public (track-vote-activity (member principal))
+  (let (
+    (current-activity (default-to 
+      {proposals-created: u0, votes-cast: u0, engagement-score: u0, last-reward-claimed: u0, total-rewards-earned: u0}
+      (map-get? member-activity member)))
+    (new-votes (+ (get votes-cast current-activity) u1))
+    (new-score (+ (get engagement-score current-activity) u1))
+  )
+    (ok (map-set member-activity member (merge current-activity {
+      votes-cast: new-votes,
+      engagement-score: new-score
+    })))
+  )
+)
+
+(define-public (claim-engagement-reward)
+  (let (
+    (caller tx-sender)
+    (member-info (unwrap! (map-get? members caller) ERR_NOT_MEMBER))
+    (activity (unwrap! (map-get? member-activity caller) ERR_NO_REWARDS_AVAILABLE))
+    (current-block stacks-block-height)
+  )
+    (asserts! (>= (get engagement-score activity) REWARD_THRESHOLD) ERR_NO_REWARDS_AVAILABLE)
+    (asserts! (>= current-block (+ (get last-reward-claimed activity) REWARD_COOLDOWN)) ERR_COOLDOWN_ACTIVE)
+    (asserts! (>= (var-get treasury-balance) REWARD_AMOUNT) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? REWARD_AMOUNT tx-sender caller)))
+    (var-set treasury-balance (- (var-get treasury-balance) REWARD_AMOUNT))
+    (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) REWARD_AMOUNT))
+    
+    (map-set member-activity caller (merge activity {
+      engagement-score: u0,
+      last-reward-claimed: current-block,
+      total-rewards-earned: (+ (get total-rewards-earned activity) REWARD_AMOUNT)
+    }))
+    
+    (ok REWARD_AMOUNT)
+  )
+)
+
+(define-read-only (get-member-activity (member principal))
+  (map-get? member-activity member)
+)
+
+(define-read-only (get-total-rewards-distributed)
+  (var-get total-rewards-distributed)
+)
+
+(define-read-only (can-claim-reward (member principal))
+  (match (map-get? member-activity member)
+    activity (and 
+      (>= (get engagement-score activity) REWARD_THRESHOLD)
+      (>= stacks-block-height (+ (get last-reward-claimed activity) REWARD_COOLDOWN)))
+    false
   )
 )
