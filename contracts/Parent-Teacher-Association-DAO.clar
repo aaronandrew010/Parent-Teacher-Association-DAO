@@ -14,6 +14,13 @@
 (define-constant REWARD_THRESHOLD u5)
 (define-constant REWARD_COOLDOWN u1440)
 
+(define-constant ERR_EMERGENCY_EXISTS (err u111))
+(define-constant ERR_NOT_EMERGENCY_ELIGIBLE (err u112))
+(define-constant ERR_INSUFFICIENT_APPROVALS (err u113))
+(define-constant ERR_EMERGENCY_EXPIRED (err u114))
+(define-constant EMERGENCY_DURATION u72)
+(define-constant REQUIRED_APPROVALS u3)
+
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
@@ -334,4 +341,118 @@
       (>= stacks-block-height (+ (get last-reward-claimed activity) REWARD_COOLDOWN)))
     false
   )
+)
+
+(define-map emergency-proposals uint
+  {
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    amount: uint,
+    recipient: principal,
+    proposer: principal,
+    created-at: uint,
+    expires-at: uint,
+    parent-approvals: uint,
+    teacher-approvals: uint,
+    admin-approvals: uint,
+    executed: bool,
+    urgency-level: (string-ascii 20)
+  }
+)
+
+(define-map emergency-approvals {proposal-id: uint, approver: principal}
+  {
+    approved: bool,
+    approved-at: uint,
+    member-type: (string-ascii 10)
+  }
+)
+
+(define-public (create-emergency-proposal 
+  (title (string-ascii 100)) 
+  (description (string-ascii 500)) 
+  (amount uint) 
+  (recipient principal) 
+  (urgency-level (string-ascii 20)))
+  (let (
+    (proposal-id (+ (var-get proposal-counter) u1))
+    (member-info (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (member-type (get member-type member-info))
+  )
+    (asserts! (or (is-eq member-type "admin") (is-eq member-type "teacher")) ERR_NOT_EMERGENCY_ELIGIBLE)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? emergency-proposals proposal-id)) ERR_EMERGENCY_EXISTS)
+    
+    (map-set emergency-proposals proposal-id {
+      title: title,
+      description: description,
+      amount: amount,
+      recipient: recipient,
+      proposer: tx-sender,
+      created-at: stacks-block-height,
+      expires-at: (+ stacks-block-height EMERGENCY_DURATION),
+      parent-approvals: u0,
+      teacher-approvals: u0,
+      admin-approvals: u0,
+      executed: false,
+      urgency-level: urgency-level
+    })
+    (var-set proposal-counter proposal-id)
+    (ok proposal-id)
+  )
+)
+
+(define-public (approve-emergency (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? emergency-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (member-info (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (member-type (get member-type member-info))
+    (approval-key {proposal-id: proposal-id, approver: tx-sender})
+  )
+    (asserts! (< stacks-block-height (get expires-at proposal)) ERR_EMERGENCY_EXPIRED)
+    (asserts! (is-none (map-get? emergency-approvals approval-key)) ERR_ALREADY_VOTED)
+    (asserts! (get is-active member-info) ERR_NOT_AUTHORIZED)
+    
+    (map-set emergency-approvals approval-key {
+      approved: true,
+      approved-at: stacks-block-height,
+      member-type: member-type
+    })
+    
+    (let ((updated-proposal 
+      (if (is-eq member-type "parent")
+        (merge proposal {parent-approvals: (+ (get parent-approvals proposal) u1)})
+        (if (is-eq member-type "teacher")
+          (merge proposal {teacher-approvals: (+ (get teacher-approvals proposal) u1)})
+          (merge proposal {admin-approvals: (+ (get admin-approvals proposal) u1)})))))
+      (map-set emergency-proposals proposal-id updated-proposal)
+      (ok true)
+    )
+  )
+)
+
+(define-public (execute-emergency (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? emergency-proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (total-approvals (+ (+ (get parent-approvals proposal) (get teacher-approvals proposal)) (get admin-approvals proposal)))
+  )
+    (asserts! (< stacks-block-height (get expires-at proposal)) ERR_EMERGENCY_EXPIRED)
+    (asserts! (not (get executed proposal)) ERR_NOT_AUTHORIZED)
+    (asserts! (>= total-approvals REQUIRED_APPROVALS) ERR_INSUFFICIENT_APPROVALS)
+    (asserts! (>= (var-get treasury-balance) (get amount proposal)) ERR_INSUFFICIENT_FUNDS)
+    (asserts! (and (> (get parent-approvals proposal) u0) (> (get teacher-approvals proposal) u0)) ERR_INSUFFICIENT_APPROVALS)
+    
+    (try! (as-contract (stx-transfer? (get amount proposal) tx-sender (get recipient proposal))))
+    (var-set treasury-balance (- (var-get treasury-balance) (get amount proposal)))
+    (map-set emergency-proposals proposal-id (merge proposal {executed: true}))
+    (ok (get amount proposal))
+  )
+)
+
+(define-read-only (get-emergency-proposal (proposal-id uint))
+  (map-get? emergency-proposals proposal-id)
+)
+
+(define-read-only (get-emergency-approval (proposal-id uint) (approver principal))
+  (map-get? emergency-approvals {proposal-id: proposal-id, approver: approver})
 )
