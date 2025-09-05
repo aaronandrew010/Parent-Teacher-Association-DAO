@@ -21,6 +21,12 @@
 (define-constant EMERGENCY_DURATION u72)
 (define-constant REQUIRED_APPROVALS u3)
 
+(define-constant ERR_INVALID_DELEGATE (err u115))
+(define-constant ERR_SELF_DELEGATION (err u116))
+(define-constant ERR_CIRCULAR_DELEGATION (err u117))
+(define-constant ERR_NO_DELEGATION (err u118))
+
+
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
@@ -455,4 +461,75 @@
 
 (define-read-only (get-emergency-approval (proposal-id uint) (approver principal))
   (map-get? emergency-approvals {proposal-id: proposal-id, approver: approver})
+)
+
+(define-map delegations principal principal)
+
+(define-public (set-delegate (delegate principal))
+  (let (
+    (caller tx-sender)
+    (current-delegate (map-get? delegations caller))
+  )
+    (asserts! (is-some (map-get? members caller)) ERR_NOT_MEMBER)
+    (asserts! (is-some (map-get? members delegate)) ERR_INVALID_DELEGATE)
+    (asserts! (not (is-eq caller delegate)) ERR_SELF_DELEGATION)
+    (asserts! (is-none (map-get? delegations delegate)) ERR_CIRCULAR_DELEGATION)
+    (asserts! (get is-active (unwrap! (map-get? members delegate) ERR_INVALID_DELEGATE)) ERR_NOT_AUTHORIZED)
+    
+    (ok (map-set delegations caller delegate))
+  )
+)
+
+(define-public (remove-delegate)
+  (let ((caller tx-sender))
+    (asserts! (is-some (map-get? members caller)) ERR_NOT_MEMBER)
+    (asserts! (is-some (map-get? delegations caller)) ERR_NO_DELEGATION)
+    (ok (map-delete delegations caller))
+  )
+)
+
+(define-public (vote-with-delegation (proposal-id uint) (vote-for bool) (on-behalf-of (optional principal)))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (actual-voter (default-to tx-sender on-behalf-of))
+    (delegate-check (map-get? delegations actual-voter))
+    (vote-key {proposal-id: proposal-id, voter: actual-voter})
+  )
+    (asserts! (< stacks-block-height (get voting-end proposal)) ERR_VOTING_ENDED)
+    (asserts! (is-none (map-get? votes vote-key)) ERR_ALREADY_VOTED)
+    
+    (if (is-some on-behalf-of)
+      (begin
+        (asserts! (is-eq tx-sender (unwrap! delegate-check ERR_NOT_AUTHORIZED)) ERR_NOT_AUTHORIZED)
+        (asserts! (get is-active (unwrap! (map-get? members actual-voter) ERR_NOT_MEMBER)) ERR_NOT_AUTHORIZED)
+      )
+      (asserts! (get is-active (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER)) ERR_NOT_AUTHORIZED)
+    )
+    
+    (map-set votes vote-key {
+      vote: vote-for,
+      voted-at: stacks-block-height
+    })
+    
+    (if vote-for
+      (map-set proposals proposal-id (merge proposal {votes-for: (+ (get votes-for proposal) u1)}))
+      (map-set proposals proposal-id (merge proposal {votes-against: (+ (get votes-against proposal) u1)}))
+    )
+    
+    (ok vote-for)
+  )
+)
+
+(define-read-only (get-delegate (member principal))
+  (map-get? delegations member)
+)
+
+(define-read-only (has-delegations (delegate principal))
+  (let ((sample-check (map-get? delegations delegate)))
+    (is-some sample-check)
+  )
+)
+
+(define-read-only (get-voting-power (member principal))
+  u1
 )
