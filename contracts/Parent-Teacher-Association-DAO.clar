@@ -26,6 +26,11 @@
 (define-constant ERR_CIRCULAR_DELEGATION (err u117))
 (define-constant ERR_NO_DELEGATION (err u118))
 
+(define-constant ERR_AMENDMENT_EXISTS (err u119))
+(define-constant ERR_AMENDMENT_NOT_FOUND (err u120))
+(define-constant ERR_NOT_ORIGINAL_PROPOSER (err u121))
+(define-constant ERR_AMENDMENT_NOT_APPROVED (err u122))
+
 
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var proposal-counter uint u0)
@@ -532,4 +537,85 @@
 
 (define-read-only (get-voting-power (member principal))
   u1
+)
+
+(define-map amendments {proposal-id: uint, amendment-id: uint}
+  {
+    proposer: principal,
+    new-title: (optional (string-ascii 100)),
+    new-description: (optional (string-ascii 500)),
+    new-amount: (optional uint),
+    new-recipient: (optional principal),
+    created-at: uint,
+    approved: bool,
+    executed: bool
+  }
+)
+
+(define-map amendment-counter uint uint)
+
+(define-public (propose-amendment 
+  (proposal-id uint) 
+  (new-title (optional (string-ascii 100)))
+  (new-description (optional (string-ascii 500)))
+  (new-amount (optional uint))
+  (new-recipient (optional principal)))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (member-info (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (current-count (default-to u0 (map-get? amendment-counter proposal-id)))
+    (amendment-id (+ current-count u1))
+  )
+    (asserts! (< stacks-block-height (get voting-end proposal)) ERR_VOTING_ENDED)
+    (asserts! (get is-active member-info) ERR_NOT_AUTHORIZED)
+    
+    (map-set amendments {proposal-id: proposal-id, amendment-id: amendment-id} {
+      proposer: tx-sender,
+      new-title: new-title,
+      new-description: new-description,
+      new-amount: new-amount,
+      new-recipient: new-recipient,
+      created-at: stacks-block-height,
+      approved: false,
+      executed: false
+    })
+    (map-set amendment-counter proposal-id amendment-id)
+    (ok amendment-id)
+  )
+)
+
+(define-public (approve-amendment (proposal-id uint) (amendment-id uint))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (amendment (unwrap! (map-get? amendments {proposal-id: proposal-id, amendment-id: amendment-id}) ERR_AMENDMENT_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender (get proposer proposal)) ERR_NOT_ORIGINAL_PROPOSER)
+    (asserts! (< stacks-block-height (get voting-end proposal)) ERR_VOTING_ENDED)
+    (map-set amendments {proposal-id: proposal-id, amendment-id: amendment-id} (merge amendment {approved: true}))
+    (ok true)
+  )
+)
+
+(define-public (execute-amendment (proposal-id uint) (amendment-id uint))
+  (let (
+    (proposal (unwrap! (map-get? proposals proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (amendment (unwrap! (map-get? amendments {proposal-id: proposal-id, amendment-id: amendment-id}) ERR_AMENDMENT_NOT_FOUND))
+  )
+    (asserts! (get approved amendment) ERR_AMENDMENT_NOT_APPROVED)
+    (asserts! (not (get executed amendment)) ERR_NOT_AUTHORIZED)
+    (asserts! (< stacks-block-height (get voting-end proposal)) ERR_VOTING_ENDED)
+    
+    (map-set proposals proposal-id (merge proposal {
+      title: (default-to (get title proposal) (get new-title amendment)),
+      description: (default-to (get description proposal) (get new-description amendment)),
+      amount: (default-to (get amount proposal) (get new-amount amendment)),
+      recipient: (default-to (get recipient proposal) (get new-recipient amendment))
+    }))
+    (map-set amendments {proposal-id: proposal-id, amendment-id: amendment-id} (merge amendment {executed: true}))
+    (ok true)
+  )
+)
+
+(define-read-only (get-amendment (proposal-id uint) (amendment-id uint))
+  (map-get? amendments {proposal-id: proposal-id, amendment-id: amendment-id})
 )
