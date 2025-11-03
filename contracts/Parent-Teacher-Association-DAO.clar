@@ -32,6 +32,12 @@
 (define-constant ERR_AMENDMENT_NOT_APPROVED (err u122))
 
 
+(define-constant ERR_MILESTONE_NOT_FOUND (err u123))
+(define-constant ERR_MILESTONE_COMPLETED (err u124))
+(define-constant ERR_INVALID_MILESTONE_COUNT (err u125))
+(define-constant ERR_INSUFFICIENT_MILESTONE_APPROVALS (err u126))
+(define-constant MILESTONE_APPROVAL_THRESHOLD u2)
+
 (define-data-var total-rewards-distributed uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var treasury-balance uint u0)
@@ -618,4 +624,116 @@
 
 (define-read-only (get-amendment (proposal-id uint) (amendment-id uint))
   (map-get? amendments {proposal-id: proposal-id, amendment-id: amendment-id})
+)
+
+(define-map milestone-proposals uint
+  {
+    base-proposal-id: uint,
+    total-milestones: uint,
+    amount-per-milestone: uint,
+    milestones-completed: uint,
+    total-released: uint,
+    proposer: principal,
+    recipient: principal,
+    active: bool
+  }
+)
+
+(define-map milestone-completion {milestone-proposal-id: uint, milestone-number: uint}
+  {
+    completed: bool,
+    completion-block: uint,
+    verifier-approvals: uint,
+    funds-released: bool,
+    description: (string-ascii 200)
+  }
+)
+
+(define-map milestone-verifications {milestone-proposal-id: uint, milestone-number: uint, verifier: principal}
+  {
+    verified: bool,
+    verified-at: uint
+  }
+)
+
+(define-public (create-milestone-proposal (base-proposal-id uint) (total-milestones uint) (description (string-ascii 200)))
+  (let (
+    (proposal (unwrap! (map-get? proposals base-proposal-id) ERR_PROPOSAL_NOT_FOUND))
+    (member-info (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (amount-per-milestone (/ (get amount proposal) total-milestones))
+  )
+    (asserts! (is-eq (get proposer proposal) tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (and (> total-milestones u0) (<= total-milestones u10)) ERR_INVALID_MILESTONE_COUNT)
+    (asserts! (not (get executed proposal)) ERR_NOT_AUTHORIZED)
+    
+    (map-set milestone-proposals base-proposal-id {
+      base-proposal-id: base-proposal-id,
+      total-milestones: total-milestones,
+      amount-per-milestone: amount-per-milestone,
+      milestones-completed: u0,
+      total-released: u0,
+      proposer: tx-sender,
+      recipient: (get recipient proposal),
+      active: true
+    })
+    (ok base-proposal-id)
+  )
+)
+
+(define-public (verify-milestone-completion (milestone-proposal-id uint) (milestone-number uint))
+  (let (
+    (milestone-plan (unwrap! (map-get? milestone-proposals milestone-proposal-id) ERR_MILESTONE_NOT_FOUND))
+    (member-info (unwrap! (map-get? members tx-sender) ERR_NOT_MEMBER))
+    (member-type (get member-type member-info))
+    (verification-key {milestone-proposal-id: milestone-proposal-id, milestone-number: milestone-number, verifier: tx-sender})
+    (milestone-key {milestone-proposal-id: milestone-proposal-id, milestone-number: milestone-number})
+    (current-milestone (default-to 
+      {completed: false, completion-block: u0, verifier-approvals: u0, funds-released: false, description: ""}
+      (map-get? milestone-completion milestone-key)))
+  )
+    (asserts! (get is-active member-info) ERR_NOT_AUTHORIZED)
+    (asserts! (or (is-eq member-type "admin") (is-eq member-type "teacher")) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (map-get? milestone-verifications verification-key)) ERR_ALREADY_VOTED)
+    (asserts! (not (get funds-released current-milestone)) ERR_MILESTONE_COMPLETED)
+    
+    (map-set milestone-verifications verification-key {verified: true, verified-at: stacks-block-height})
+    (map-set milestone-completion milestone-key 
+      (merge current-milestone {verifier-approvals: (+ (get verifier-approvals current-milestone) u1)}))
+    (ok true)
+  )
+)
+
+(define-public (release-milestone-funds (milestone-proposal-id uint) (milestone-number uint))
+  (let (
+    (milestone-plan (unwrap! (map-get? milestone-proposals milestone-proposal-id) ERR_MILESTONE_NOT_FOUND))
+    (milestone-key {milestone-proposal-id: milestone-proposal-id, milestone-number: milestone-number})
+    (milestone-data (unwrap! (map-get? milestone-completion milestone-key) ERR_MILESTONE_NOT_FOUND))
+    (release-amount (get amount-per-milestone milestone-plan))
+  )
+    (asserts! (>= (get verifier-approvals milestone-data) MILESTONE_APPROVAL_THRESHOLD) ERR_INSUFFICIENT_MILESTONE_APPROVALS)
+    (asserts! (not (get funds-released milestone-data)) ERR_MILESTONE_COMPLETED)
+    (asserts! (>= (var-get treasury-balance) release-amount) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? release-amount tx-sender (get recipient milestone-plan))))
+    (var-set treasury-balance (- (var-get treasury-balance) release-amount))
+    (map-set milestone-completion milestone-key (merge milestone-data {funds-released: true, completed: true, completion-block: stacks-block-height}))
+    (map-set milestone-proposals milestone-proposal-id 
+      (merge milestone-plan {
+        milestones-completed: (+ (get milestones-completed milestone-plan) u1),
+        total-released: (+ (get total-released milestone-plan) release-amount)
+      }))
+    (ok release-amount)
+  )
+)
+
+(define-read-only (get-milestone-proposal (proposal-id uint))
+  (map-get? milestone-proposals proposal-id)
+)
+
+(define-read-only (get-milestone-status (milestone-proposal-id uint) (milestone-number uint))
+  (map-get? milestone-completion {milestone-proposal-id: milestone-proposal-id, milestone-number: milestone-number})
+)
+
+(define-read-only (has-verified-milestone (milestone-proposal-id uint) (milestone-number uint) (verifier principal))
+  (map-get? milestone-verifications {milestone-proposal-id: milestone-proposal-id, milestone-number: milestone-number, verifier: verifier})
 )
